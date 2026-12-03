@@ -1,0 +1,1352 @@
+---
+title: "Cross-population heterogeneity analysis"
+author: "A. Chong"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+params:
+  traits: null
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "100%")
+required_packages <- c("dplyr", "tidyr", "ggplot2", "knitr", "rmarkdown", "scales", "patchwork",
+                       "openxlsx", "xfun")
+missing <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) stop("Install required packages: ", paste(missing, collapse = ", "))
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+})
+
+# Discover one input per exposure. To restrict the report, set params$traits
+# in the YAML header, e.g. ["sbp", "dbp"].
+data_dir <- file.path("..", "data")
+pattern <- "_pop_extract_common_snps_clumped_corrected\\.rds$"
+all_files <- list.files(data_dir, pattern = pattern, full.names = TRUE)
+if (!length(all_files)) stop("No matching exposure RDS files found in ", data_dir)
+trait_names <- sub(pattern, "", basename(all_files))
+files <- stats::setNames(all_files, trait_names)
+if (!is.null(params$traits)) {
+  requested <- as.character(unlist(params$traits))
+  unknown <- setdiff(requested, names(files))
+  if (length(unknown)) stop("Unknown trait(s): ", paste(unknown, collapse = ", "),
+                            ". Available traits: ", paste(names(files), collapse = ", "))
+  files <- files[requested]
+}
+populations <- c("AFR", "AMR", "EAS", "EUR", "SAS", "UGR")
+alpha <- 0.05
+# EUR is used as the discovery/reference population for replication analyses.
+# The thresholds reproduce the original analyses: genome-wide significance for
+# all SNPs, and nominal significance in the drug-target subset.
+replication_discovery_p <- 5e-8
+drug_replication_discovery_p <- 0.05
+
+# Per-population heterogeneity contribution:
+#   "loo" = leave-one-out standardised residual (recommended; ~N(0, 1) under
+#           homogeneity for every population, including heavily weighted EUR)
+#   "qj"  = original Q_j = w_j (beta_j - beta_IVW)^2 compared with chi-square(1)
+#           (deflated for populations that dominate the IVW estimate)
+contribution_method <- "loo"
+
+# Cross-ancestry scatter figures (EUR vs each non-EUR population). Traits are
+# grouped into one figure per group; traits absent from `files` are dropped.
+figure_groups <- list(
+  blood_pressure = c("sbp", "dbp", "pp"),
+  lipids = c("ldlc", "hdl", "tg")
+)
+trait_labels <- c(sbp = "SBP", dbp = "DBP", pp = "PP",
+                  ldlc = "LDL-C", hdl = "HDL-C", tg = "Triglycerides")
+figure_dir <- file.path("..", "figures")
+show_ci <- TRUE  # draw 95% CIs for the non-EUR estimates
+
+# Standard error of the genomic inflation factor (lambda) in the QQ plots:
+# "bootstrap" (resample SNPs) or "asymptotic" (large-sample SE of a median).
+lambda_se_method <- "bootstrap"
+lambda_boot_n <- 1000
+lambda_boot_seed <- 20261127
+
+# Combined publication figure of drug-target Bonferroni hits (all traits).
+# Units are added to each panel's x-axis label; set to "" to omit.
+trait_units <- c(sbp = "mmHg", dbp = "mmHg", pp = "mmHg", ldlc = "mmol/L", hdl = "mmol/L", tg = "")
+# Panel order by trait (traits not listed are added at the end)
+drug_fig_trait_order <- c("ldlc", "hdl", "sbp", "dbp", "pp", "tg")
+drug_fig_ncol <- 3
+
+# MultiSuSiE multi-ancestry fine-mapping of the drug-target heterogeneity SNPs.
+# The report writes ../multisusie/targets.csv; regions and LD are prepared on
+# the HPC with script/multisusie/prepare_regions.R, then fine-mapped with
+# script/multisusie/run_multisusie.py. Results in ../multisusie/results are
+# read back into this report.
+multisusie_dir <- file.path("..", "multisusie")
+run_multisusie <- FALSE      # TRUE: run run_multisusie.py from the report
+python_bin <- "python3"       # Python with MultiSuSiE installed
+multisusie_L <- 10
+multisusie_rho <- 0.75
+multisusie_coverage <- 0.95
+multisusie_min_abs_corr <- 0.5
+drug_fig_width_mm <- 180
+
+# Publication figures: non-EUR vs EUR betas with this report's
+# Bonferroni-significant heterogeneity SNPs drawn as a second layer.
+#   pub_base_data = "csv": background points from the rescaling pipeline's
+#                   harmonised_<trait>_beta_SE_corrected_comparison.csv files
+#                   (palindromic SNPs removed; METAL clumped SNPs only)
+#                 = "rds": background points from the same .rds files used for
+#                   the Q test, so every Bonferroni SNP has a background point
+#   pub_stage     = "after" (rescaled non-EUR betas) or "before" (EUR-harmonised
+#                   betas before rescaling, with fitted OLS line; csv only)
+pub_base_data <- "csv"
+pub_stage <- "after"
+# Trait names used in the CSV file names, where they differ from the .rds names
+csv_trait_names <- c(hdl = "hdlc")
+pub_fig_width_mm <- 180
+pub_fig_height_mm <- 118
+pub_base_pt <- 7
+pub_hit_colour <- "#D6604D"
+```
+
+```{r excel-helpers, include=FALSE}
+# Every table shown in the report is also collected here and written to one
+# Excel workbook (one sheet per table, plus a contents sheet) at the end.
+table_dir <- file.path("..", "tables")
+excel_file <- file.path(table_dir, "heterogeneity_exposures_tables.xlsx")
+excel_tables <- list()
+excel_index <- list()
+
+excel_sheet_name <- function(name) {
+  name <- gsub("[\\[\\]:*?/\\\\]", "", name, perl = TRUE)
+  name <- substr(trimws(name), 1, 31)
+  base <- name
+  i <- 1L
+  while (name %in% names(excel_tables)) {
+    i <- i + 1L
+    suffix <- paste0(" (", i, ")")
+    name <- paste0(substr(base, 1, 31 - nchar(suffix)), suffix)
+  }
+  name
+}
+
+# Show a table in the report and register it for the Excel workbook.
+#   sheet: short sheet name (max 31 characters; truncated/deduplicated)
+#   description: longer description listed on the contents sheet
+#   print_it: TRUE inside results='asis' loops; FALSE returns the kable so a
+#             normal chunk prints it
+show_table <- function(x, sheet, description = sheet, digits = 5, caption = NULL,
+                       print_it = TRUE) {
+  x <- as.data.frame(x, stringsAsFactors = FALSE)
+  name <- excel_sheet_name(sheet)
+  excel_tables[[name]] <<- x
+  excel_index[[name]] <<- description
+  k <- knitr::kable(x, digits = digits, caption = caption)
+  if (print_it) {
+    print(k)
+    return(invisible(k))
+  }
+  k
+}
+
+# Register a table for Excel without showing it in the report (e.g. full
+# per-SNP results that would be too long to display).
+export_only <- function(x, sheet, description = sheet) {
+  name <- excel_sheet_name(sheet)
+  excel_tables[[name]] <<- as.data.frame(x, stringsAsFactors = FALSE)
+  excel_index[[name]] <<- description
+  invisible(name)
+}
+```
+
+# Analysis overview
+
+The report analyses each matching exposure file in `../data/`. For every trait it includes the overall Cochran's Q heterogeneity test, per-population Q contributions, multiple-testing correction, and EUR-referenced expected-versus-observed replication analyses. Overall and drug-target heterogeneity tests use separate Bonferroni thresholds based on the number of testable SNPs, with FDR-adjusted p-values reported alongside.
+
+```{r selected-inputs}
+show_table(data.frame(trait = names(files), input = basename(files)),
+           sheet = "Inputs", description = "Exposure datasets selected for analysis",
+           caption = "Exposure datasets selected for analysis", print_it = FALSE)
+```
+
+# Analysis functions
+
+```{r functions}
+fixed_effects_meta_analysis <- function(beta_vec, se_vec) {
+  if (length(beta_vec) != length(se_vec)) stop("beta_vec and se_vec must have equal lengths")
+  keep <- is.finite(beta_vec) & is.finite(se_vec) & se_vec > 0
+  beta_vec <- beta_vec[keep]
+  se_vec <- se_vec[keep]
+  n <- length(beta_vec)
+  if (!n) return(list(beta = NA_real_, se = NA_real_, Q = NA_real_, Qdf = 0L,
+                      Qpval = NA_real_, Qj = numeric(), Qjpval = numeric()))
+  w <- 1 / se_vec^2
+  beta <- sum(beta_vec * w) / sum(w)
+  se <- sqrt(1 / sum(w))
+  Qj <- w * (beta - beta_vec)^2
+  Q <- sum(Qj)
+  Qdf <- n - 1L
+  Qpval <- if (Qdf > 0L) pchisq(Q, df = Qdf, lower.tail = FALSE) else NA_real_
+  # Leave-one-out standardised residual: compare each population with the IVW
+  # estimate of all *other* populations. Unlike Q_j, this is ~N(0, 1) under
+  # homogeneity whatever the population's weight.
+  loo_z <- if (n >= 2L) {
+    vapply(seq_len(n), function(j) {
+      b_minus <- sum(beta_vec[-j] * w[-j]) / sum(w[-j])
+      se_minus <- sqrt(1 / sum(w[-j]))
+      (beta_vec[j] - b_minus) / sqrt(se_vec[j]^2 + se_minus^2)
+    }, numeric(1))
+  } else rep(NA_real_, n)
+  list(beta = beta, se = se, Q = Q, Qdf = Qdf, Qpval = Qpval,
+       Qj = Qj, Qjpval = pchisq(Qj, df = 1, lower.tail = FALSE),
+       loo_z = loo_z, loo_pval = 2 * pnorm(-abs(loo_z)))
+}
+
+combine_data <- function(sslist) {
+  if (!length(sslist)) stop("sslist must not be empty")
+  if (is.null(names(sslist)) || any(names(sslist) == "")) stop("sslist must be a named list")
+  pieces <- lapply(seq_along(sslist), function(i) {
+    pop <- names(sslist)[i]
+    dat <- sslist[[i]]
+    absent <- setdiff(c("snpid", "beta", "se"), names(dat))
+    if (length(absent)) stop("Population ", pop, " is missing: ", paste(absent, collapse = ", "))
+    dat <- dat %>% select(snpid, beta, se) %>% filter(!is.na(snpid)) %>%
+      distinct(snpid, .keep_all = TRUE)
+    names(dat)[names(dat) == "beta"] <- paste0("beta_", pop)
+    names(dat)[names(dat) == "se"] <- paste0("se_", pop)
+    dat
+  })
+  Reduce(function(x, y) full_join(x, y, by = "snpid"), pieces)
+}
+
+heterogeneity_test <- function(sslist, contribution = contribution_method) {
+  contribution <- match.arg(contribution, c("loo", "qj"))
+  contribution_field <- if (contribution == "loo") "loo_pval" else "Qjpval"
+  if (length(sslist) < 2L) stop("At least two population datasets are required")
+  if (is.null(names(sslist)) || any(names(sslist) == "")) stop("sslist must be a named list")
+  joined <- combine_data(sslist)
+  beta_cols <- paste0("beta_", names(sslist))
+  se_cols <- paste0("se_", names(sslist))
+  beta_mat <- as.matrix(joined[, beta_cols, drop = FALSE])
+  se_mat <- as.matrix(joined[, se_cols, drop = FALSE])
+  analyses <- lapply(seq_len(nrow(joined)), function(i) {
+    fixed_effects_meta_analysis(as.numeric(beta_mat[i, ]), as.numeric(se_mat[i, ]))
+  })
+  q <- tibble::tibble(
+    snpid = joined$snpid,
+    beta_fixed = vapply(analyses, `[[`, numeric(1), "beta"),
+    se_fixed = vapply(analyses, `[[`, numeric(1), "se"),
+    Q = vapply(analyses, `[[`, numeric(1), "Q"),
+    Qdf = vapply(analyses, `[[`, integer(1), "Qdf"),
+    Qpval = vapply(analyses, `[[`, numeric(1), "Qpval"),
+    n_pop = rowSums(is.finite(beta_mat) & is.finite(se_mat) & se_mat > 0)
+  )
+  qj_mat <- matrix(NA_real_, nrow = length(analyses), ncol = length(sslist),
+                   dimnames = list(NULL, names(sslist)))
+  for (i in seq_along(analyses)) {
+    valid <- is.finite(beta_mat[i, ]) & is.finite(se_mat[i, ]) & se_mat[i, ] > 0
+    if (any(valid)) qj_mat[i, valid] <- analyses[[i]][[contribution_field]]
+  }
+  qj <- as_tibble(qj_mat)
+  qj$snpid <- joined$snpid
+  list(Q = q, Qj = qj)
+}
+
+expected_vs_observed_replication <- function(b_disc, b_rep, se_disc, se_rep, alpha) {
+  if (!(length(b_disc) == length(b_rep) && length(b_disc) == length(se_disc) &&
+        length(b_disc) == length(se_rep))) stop("All vectors must have equal lengths")
+  if (length(alpha) != 1L || !is.finite(alpha) || alpha <= 0 || alpha >= 1)
+    stop("alpha must be between 0 and 1")
+  keep <- is.finite(b_disc) & is.finite(b_rep) & is.finite(se_disc) &
+    is.finite(se_rep) & se_disc > 0 & se_rep > 0
+  b_disc <- b_disc[keep]; b_rep <- b_rep[keep]
+  se_disc <- se_disc[keep]; se_rep <- se_rep[keep]
+  p_sign <- pnorm(-abs(b_disc) / se_disc) * pnorm(-abs(b_disc) / se_rep) +
+    (1 - pnorm(-abs(b_disc) / se_disc)) * (1 - pnorm(-abs(b_disc) / se_rep))
+  # Expected power to reach two-sided significance in the replication sample if
+  # the true effect equals the discovery estimate. (Previously the second term
+  # used +abs(b_disc), so both terms were the lower tail and power was ~0.)
+  p_sig <- pnorm(-abs(b_disc) / se_rep + qnorm(alpha / 2)) +
+    (1 - pnorm(-abs(b_disc) / se_rep - qnorm(alpha / 2)))
+  # Two-sided replication p-value, matching the two-sided expectation above.
+  p_rep <- 2 * pnorm(abs(b_rep) / se_rep, lower.tail = FALSE)
+  n <- length(b_disc)
+  expected_sign <- sum(p_sign); observed_sign <- sum(sign(b_disc) == sign(b_rep))
+  expected_sig <- sum(p_sig); observed_sig <- sum(p_rep < alpha)
+  binom_p <- function(observed, expected) {
+    if (n == 0L || expected <= 0 || expected >= n) NA_real_
+    else binom.test(observed, n, expected / n)$p.value
+  }
+  list(
+    res = tibble::tibble(nsnp = rep(n, 4), metric = c("Sign", "Sign", "P-value", "P-value"),
+      datum = c("Expected", "Observed", "Expected", "Observed"),
+      value = c(expected_sign, observed_sign, expected_sig, observed_sig),
+      pdiff = c(NA_real_, binom_p(observed_sign, expected_sign), NA_real_,
+                binom_p(observed_sig, expected_sig))),
+    variants = tibble::tibble(expected_power = p_sig, observed_sig = p_rep < alpha,
+      replication_fail = p_sig > 0.95 & !(p_rep < alpha),
+      expected_sign = p_sign, observed_sign = sign(b_disc) == sign(b_rep),
+      sign_fail = p_sign > 0.95 & !(sign(b_disc) == sign(b_rep)))
+  )
+}
+
+forest_plot <- function(sslist, snp) {
+  dat <- bind_rows(lapply(names(sslist), function(pop) {
+    x <- sslist[[pop]]
+    x <- x[x$snpid == snp, , drop = FALSE]
+    if (!nrow(x)) return(NULL)
+    tibble::tibble(beta = x$beta[1], se = x$se[1], label = pop)
+  }))
+  if (!nrow(dat)) stop("SNP not found: ", snp)
+  ggplot(dat, aes(x = beta, y = label)) + geom_point() +
+    geom_errorbarh(aes(xmin = beta - 1.96 * se, xmax = beta + 1.96 * se), height = 0) +
+    geom_vline(xintercept = 0, linetype = "dotted") +
+    labs(x = "Effect estimate (95% CI)", y = "Population") + theme_bw()
+}
+
+plot_heterogeneous_snps <- function(dat, hits, plot_title) {
+  if (!nrow(hits)) {
+    cat("No SNPs pass the Bonferroni threshold for this analysis.\n")
+    return(invisible(NULL))
+  }
+  plot_dat <- dat %>% semi_join(hits, by = "snpid") %>%
+    mutate(pop = factor(pop, levels = populations))
+  ggplot(plot_dat, aes(x = beta, y = pop, colour = pop)) +
+    geom_errorbarh(aes(xmin = beta - 1.96 * se, xmax = beta + 1.96 * se), height = 0) +
+    geom_point() + geom_vline(xintercept = 0, linetype = "dotted") +
+    facet_wrap(vars(snpid), scales = "free_y") +
+    labs(title = plot_title, x = "Effect estimate (95% CI)", y = "Population") +
+    theme_bw() + theme(legend.position = "none", strip.text = element_text(size = 8))
+}
+
+# Forest plot for drug-target Bonferroni hits. Everything is derived from the
+# data: SNPs are ordered by heterogeneity p-value (strongest at the top), strip
+# labels are "chr:pos_<target gene>", the combined row is the IVW fixed-effect
+# estimate from heterogeneity_test(), and the population making the largest
+# contribution to Q (smallest per-population Q p-value) is drawn as a square.
+# Returns a list of plots, with at most snps_per_page SNPs per plot.
+plot_drug_hits_forest <- function(dat, hits, qj, plot_title, snps_per_page = 3,
+                                  gene_cols = c("Target gene", "target_gene", "gene", "Gene")) {
+  if (!nrow(hits)) {
+    cat("No SNPs pass the Bonferroni threshold for this analysis.\n")
+    return(invisible(NULL))
+  }
+  hits <- hits %>% arrange(Qpval)
+  snp_order <- hits$snpid
+
+  # Strip labels: chromosome:position followed by the annotated target gene.
+  gene_col <- intersect(gene_cols, names(dat))[1]
+  label_dat <- dat %>% filter(snpid %in% snp_order) %>% distinct(snpid, .keep_all = TRUE)
+  genes <- if (is.na(gene_col)) rep(NA_character_, nrow(label_dat)) else as.character(label_dat[[gene_col]])
+  strip_labels <- ifelse(is.na(genes) | genes == "", label_dat$snpid,
+                         paste0(sub("_.*$", "", label_dat$snpid), "_", genes))
+  strip_labels <- stats::setNames(strip_labels, label_dat$snpid)
+
+  # Population with the largest Q contribution for each SNP.
+  lead_pop <- qj %>% filter(snpid %in% snp_order) %>%
+    pivot_longer(-snpid, names_to = "pop", values_to = "p") %>%
+    filter(is.finite(p)) %>% group_by(snpid) %>% filter(p == min(p)) %>%
+    ungroup() %>% transmute(snpid, pop, lead = TRUE)
+
+  point_levels <- c("Population estimate", "Largest Q contribution", "Combined (IVW fixed effect)")
+  plot_dat <- bind_rows(
+    dat %>% filter(snpid %in% snp_order) %>% select(snpid, pop, beta, se) %>%
+      mutate(pop = as.character(pop)),
+    hits %>% transmute(snpid, pop = "Combined", beta = beta_fixed, se = se_fixed)
+  ) %>%
+    left_join(lead_pop, by = c("snpid", "pop")) %>%
+    mutate(
+      point_type = factor(case_when(pop == "Combined" ~ point_levels[3],
+                                    !is.na(lead) ~ point_levels[2],
+                                    TRUE ~ point_levels[1]), levels = point_levels),
+      # Reverse so populations read top-down with Combined at the bottom.
+      pop = factor(pop, levels = rev(c(populations, "Combined"))),
+      snpid = factor(snpid, levels = snp_order)
+    )
+
+  # Split many hits across several figures so each panel stays legible.
+  pages <- split(snp_order, ceiling(seq_along(snp_order) / snps_per_page))
+  lapply(seq_along(pages), function(i) {
+    page_title <- if (length(pages) > 1L)
+      sprintf("%s (%d of %d)", plot_title, i, length(pages)) else plot_title
+    page_dat <- plot_dat %>% filter(snpid %in% pages[[i]]) %>%
+      mutate(snpid = factor(as.character(snpid), levels = pages[[i]]))
+    forest_page(page_dat, strip_labels, point_levels, page_title)
+  })
+}
+
+forest_page <- function(plot_dat, strip_labels, point_levels, plot_title) {
+  ggplot(plot_dat, aes(x = beta, y = pop, shape = point_type)) +
+    geom_point(size = 3) +
+    geom_errorbarh(aes(xmin = beta - 1.96 * se, xmax = beta + 1.96 * se), height = 0) +
+    geom_vline(xintercept = 0, linetype = "dotted") +
+    facet_grid(snpid ~ ., switch = "y", scales = "free_y", space = "free_y",
+               labeller = labeller(snpid = as_labeller(strip_labels))) +
+    scale_shape_manual(values = stats::setNames(c(19, 15, 17), point_levels), drop = FALSE,
+                       name = NULL) +
+    labs(title = plot_title, x = "Beta (95% CI)") +
+    theme(
+      axis.title.y = element_blank(),
+      axis.text.y = element_text(size = 11),
+      axis.ticks.y = element_blank(),
+      axis.text.x = element_text(size = 11),
+      panel.background = element_blank(),
+      panel.border = element_rect(colour = "black", fill = NA),
+      strip.background = element_rect(colour = "black"),
+      strip.text = element_text(colour = "black"),
+      strip.placement = "outside",
+      legend.position = "bottom"
+    )
+}
+
+plot_qj <- function(qj, plot_title) {
+  long <- qj %>% pivot_longer(-snpid, names_to = "population", values_to = "p") %>%
+    filter(is.finite(p), p > 0, p <= 1)
+  if (!nrow(long)) {
+    cat("No per-population Q contribution p-values are available.\n")
+    return(invisible(NULL))
+  }
+  ggplot(long, aes(x = snpid, y = -log10(p), colour = population)) +
+    geom_point() + scale_colour_brewer(type = "qual") +
+    labs(title = plot_title, x = "SNP", y = "-log10 per-population contribution p-value", colour = "Population") +
+    theme_bw() + theme(panel.grid.minor = element_blank(), axis.text.x = element_blank(),
+                       axis.ticks.x = element_blank())
+}
+
+# Genomic inflation factor from p-values: median(chi-square_1) / median under the null.
+lambda_gc <- function(p) {
+  chisq <- qchisq(pmax(pmin(p, 1), .Machine$double.xmin), df = 1, lower.tail = FALSE)
+  median(chisq, na.rm = TRUE) / qchisq(0.5, df = 1)
+}
+
+# Standard error of lambda.
+#   "bootstrap"  : resample SNPs with replacement (lambda_boot_n times) and take
+#                  the SD of the bootstrap lambdas. Makes no distributional
+#                  assumption; reproducible via lambda_boot_seed.
+#   "asymptotic" : large-sample SE of a sample median, assuming the statistics
+#                  follow lambda x chi-square_1:
+#                  SE = lambda / (2 * f(m) * m * sqrt(n)), where m = median of
+#                  chi-square_1 and f its density at m (SE ~= 2.33 lambda / sqrt(n)).
+lambda_se <- function(p, method = lambda_se_method, B = lambda_boot_n) {
+  p <- p[is.finite(p)]
+  n <- length(p)
+  if (n < 2L) return(NA_real_)
+  if (method == "asymptotic") {
+    m <- qchisq(0.5, df = 1)
+    return(lambda_gc(p) / (2 * dchisq(m, df = 1) * m * sqrt(n)))
+  }
+  if (method != "bootstrap") stop("lambda_se_method must be 'bootstrap' or 'asymptotic'")
+  boot <- vapply(seq_len(B), function(i) lambda_gc(sample(p, n, replace = TRUE)), numeric(1))
+  stats::sd(boot)
+}
+
+lambda_table <- function(qj) {
+  long <- qj %>% pivot_longer(-snpid, names_to = "Population", values_to = "p") %>%
+    filter(is.finite(p), p > 0, p <= 1)
+  if (!nrow(long)) return(NULL)
+  set.seed(lambda_boot_seed)
+  long %>% group_by(Population) %>%
+    summarise(n_snps = n(), lambda = lambda_gc(p), lambda_se = lambda_se(p),
+              .groups = "drop") %>%
+    # CI and test on the log scale (delta method: SE(log lambda) = SE / lambda),
+    # which keeps the interval positive and suits a scale parameter.
+    mutate(log_se = lambda_se / lambda,
+           lambda_lci = lambda * exp(-1.96 * log_se),
+           lambda_uci = lambda * exp(1.96 * log_se),
+           # Two-sided Wald test of lambda = 1 on the log scale.
+           p_lambda_eq_1 = 2 * pnorm(-abs(log(lambda) / log_se))) %>%
+    select(-log_se)
+}
+
+make_qq_plot <- function(qj, plot_title, sheet = plot_title) {
+  qqdat <- qj %>% pivot_longer(-snpid, names_to = "Population", values_to = "p") %>%
+    filter(is.finite(p), p > 0, p <= 1) %>%
+    group_by(Population) %>% arrange(p, .by_group = TRUE) %>%
+    mutate(observed = -log10(p), expected = -log10(ppoints(n())), rank = row_number(),
+           n = n()) %>% ungroup()
+  if (!nrow(qqdat)) {
+    cat("No per-population Q contribution p-values are available for a QQ plot.\n")
+    return(invisible(NULL))
+  }
+  lambda_df <- lambda_table(qj)
+  pop_labels <- sprintf("%s: lambda = %.2f (95%% CI %.2f, %.2f)", lambda_df$Population,
+                        lambda_df$lambda, lambda_df$lambda_lci, lambda_df$lambda_uci)
+  qqdat <- qqdat %>%
+    mutate(Population = factor(Population, levels = lambda_df$Population, labels = pop_labels))
+
+  # Pointwise 95% band for the expected QQ line under the null, using the beta
+  # distribution of uniform order statistics (largest population n).
+  n_max <- max(qqdat$n)
+  band <- tibble::tibble(rank = seq_len(n_max)) %>%
+    mutate(expected = -log10(ppoints(n_max)),
+           lo = -log10(qbeta(0.975, rank, n_max - rank + 1)),
+           hi = -log10(qbeta(0.025, rank, n_max - rank + 1)))
+
+  qq <- ggplot(qqdat, aes(expected, observed, colour = Population)) +
+    geom_ribbon(data = band, aes(x = expected, ymin = lo, ymax = hi), inherit.aes = FALSE,
+                fill = "grey85", alpha = 0.7) +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", colour = "black") +
+    geom_point(size = 1.5, alpha = 0.7) +
+    scale_color_brewer(palette = "Dark2", name = "Population") +
+    labs(title = plot_title, x = "Expected -log10(P)", y = "Observed -log10(P)",
+         caption = sprintf("Grey band: pointwise 95%% null interval. lambda SE by %s%s.",
+                           lambda_se_method,
+                           if (lambda_se_method == "bootstrap")
+                             sprintf(" (%d resamples)", lambda_boot_n) else "")) +
+    theme_bw() + theme(panel.grid = element_blank(), legend.position = "right")
+  print(qq)
+
+  # Lambda estimates with 95% CIs; the dashed line marks no inflation.
+  forest <- ggplot(lambda_df, aes(x = lambda, y = factor(Population, levels = rev(Population)),
+                                  colour = Population)) +
+    geom_vline(xintercept = 1, linetype = "dashed") +
+    geom_errorbarh(aes(xmin = lambda_lci, xmax = lambda_uci), height = 0.2) +
+    geom_point(size = 2.5) +
+    scale_color_brewer(palette = "Dark2", guide = "none") +
+    labs(title = paste0(sub(" QQ plot$", "", plot_title), ": lambda with 95% CI"), x = "lambda (log scale)", y = NULL) +
+    scale_x_log10() +
+    theme_bw() + theme(panel.grid.minor = element_blank())
+  print(forest)
+
+  cat("\n\n")
+  show_table(lambda_df, sheet = sheet, digits = 3,
+    description = paste0(plot_title, ": genomic inflation (lambda) with SE, 95% CI and test of lambda = 1"),
+    caption = paste("Genomic inflation (lambda) by population with standard error, 95% CI and Wald test of lambda = 1",
+                    "(CI and test on the log scale; estimates from fewer than ~50 SNPs are imprecise)"))
+  cat("\n\n")
+  invisible(list(qq = qq, forest = forest, lambda = lambda_df))
+}
+
+replication_by_population <- function(reference, target, selection_p, alpha) {
+  if (!"pval" %in% names(reference)) return(NULL)
+  disc <- reference %>% filter(is.finite(pval), pval < selection_p) %>%
+    select(snpid, beta, se)
+  paired <- disc %>% inner_join(target %>% select(snpid, beta, se), by = "snpid",
+                                suffix = c("_disc", "_rep"))
+  result <- expected_vs_observed_replication(
+    paired$beta_disc, paired$beta_rep, paired$se_disc, paired$se_rep, alpha)
+  list(res = result$res, variants = bind_cols(tibble::tibble(snpid = paired$snpid), result$variants),
+       n_discovery = nrow(disc), n_paired = nrow(paired))
+}
+
+# Pair each non-EUR population with EUR and orient every SNP to the
+# EUR effect-increasing allele (both betas flipped when the EUR beta is
+# negative). Assumes alleles are already harmonised to EUR upstream.
+eur_oriented_pairs <- function(dat, pops) {
+  eur <- dat %>% filter(pop == "EUR") %>% select(snpid, beta_EUR = beta, se_EUR = se)
+  dat %>% filter(pop %in% setdiff(pops, "EUR")) %>%
+    select(snpid, pop, beta, se) %>%
+    inner_join(eur, by = "snpid") %>%
+    mutate(flip = ifelse(beta_EUR < 0, -1, 1),
+           x = beta_EUR * flip, y = beta * flip,
+           x_se = se_EUR, y_se = se)
+}
+
+# Per-population transferability summary against EUR:
+#   IVW slope through the origin of non-EUR on EUR betas (weights 1/se_pop^2),
+#   proportion of SNPs with the same sign, and the Pearson correlation.
+transferability_summary <- function(pairs) {
+  pairs %>% group_by(pop) %>%
+    summarise(
+      n_snps = n(),
+      ivw_slope = sum(x * y / y_se^2) / sum(x^2 / y_se^2),
+      ivw_slope_se = sqrt(1 / sum(x^2 / y_se^2)),
+      sign_concordance = mean(y > 0),
+      pearson_r = cor(x, y),
+      .groups = "drop"
+    ) %>%
+    mutate(ivw_slope_lci = ivw_slope - 1.96 * ivw_slope_se,
+           ivw_slope_uci = ivw_slope + 1.96 * ivw_slope_se,
+           .after = ivw_slope_se)
+}
+
+# Grid of EUR vs non-EUR scatter plots: rows = traits, columns = populations.
+# Every row shares its axis limits, so panels within a trait are comparable.
+plot_cross_ancestry <- function(pairs_by_trait, plot_title = NULL, show_ci = TRUE) {
+  label_of <- function(tr) dplyr::coalesce(unname(trait_labels[tr]), toupper(tr))
+  pairs <- bind_rows(pairs_by_trait, .id = "trait") %>%
+    mutate(trait_label = factor(label_of(trait), levels = label_of(names(pairs_by_trait))),
+           pop = factor(pop, levels = intersect(setdiff(populations, "EUR"), unique(pop))))
+  stats <- pairs %>% group_by(trait, trait_label) %>%
+    group_modify(~ transferability_summary(.x)) %>%
+    ungroup() %>%
+    mutate(pop = factor(pop, levels = levels(pairs$pop))) %>%
+    mutate(label = sprintf("slope %.2f (%.2f, %.2f)\nsign %.0f%%, n = %d",
+                           ivw_slope, ivw_slope_lci, ivw_slope_uci,
+                           100 * sign_concordance, n_snps))
+  # Per-trait limits, shared across populations; include 0 and the x range
+  # so the y = x line is always visible.
+  lims <- pairs %>% group_by(trait_label) %>%
+    summarise(xmax = max(x) * 1.05,
+              ymin = min(c(y, 0)), ymax = max(c(y, x)), .groups = "drop")
+  blank <- bind_rows(
+    lims %>% transmute(trait_label, x = 0, y = ymin),
+    lims %>% transmute(trait_label, x = xmax, y = ymax)
+  ) %>% tidyr::crossing(pop = factor(levels(pairs$pop), levels = levels(pairs$pop)))
+  ci <- pairs %>% left_join(lims, by = "trait_label") %>%
+    mutate(lo = pmax(y - 1.96 * y_se, ymin), hi = pmin(y + 1.96 * y_se, ymax))
+
+  p <- ggplot(pairs, aes(x, y)) +
+    geom_blank(data = blank) +
+    geom_hline(yintercept = 0, colour = "grey85") +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", colour = "grey40")
+  if (show_ci) {
+    p <- p + geom_linerange(data = ci, aes(ymin = lo, ymax = hi),
+                            colour = "grey70", alpha = 0.35, linewidth = 0.3)
+  }
+  p + geom_point(size = 0.9, alpha = 0.6) +
+    geom_abline(data = stats, aes(intercept = 0, slope = ivw_slope),
+                colour = "#1f77b4", linewidth = 0.6) +
+    geom_text(data = stats, aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.15, size = 2.6, lineheight = 0.9) +
+    facet_wrap(vars(trait_label, pop), ncol = nlevels(pairs$pop), scales = "free") +
+    scale_x_continuous(breaks = scales::breaks_pretty(n = 3)) +
+    scale_y_continuous(breaks = scales::breaks_pretty(n = 4)) +
+    labs(title = plot_title,
+         x = "European beta (oriented to EUR effect-increasing allele)",
+         y = "Non-European beta (same allele)") +
+    theme_bw() +
+    theme(panel.grid = element_blank(),
+          strip.background = element_rect(fill = "grey95"),
+          strip.text = element_text(face = "bold"))
+}
+```
+
+# Results by exposure
+
+```{r analyse-traits, results='asis', fig.height=6, fig.width=10}
+all_pairs <- list()
+all_transferability <- list()
+all_hits <- list()
+all_drug_hits <- list()
+for (trait in names(files)) {
+  cat("\n## ", toupper(trait), "\n\n", sep = "")
+  dat <- readRDS(files[[trait]])
+  required <- c("snpid", "pop", "beta", "se")
+  absent <- setdiff(required, names(dat))
+  if (length(absent)) {
+    cat("Skipped: required columns missing: ", paste(absent, collapse = ", "), "\n\n", sep = "")
+    next
+  }
+  dat <- dat %>% filter(pop %in% populations, !is.na(snpid), is.finite(beta),
+                        is.finite(se), se > 0) %>% arrange(pop, snpid) %>%
+    distinct(pop, snpid, .keep_all = TRUE)
+  pops <- populations[populations %in% unique(dat$pop)]
+  if (length(pops) < 2L) {
+    cat("Skipped: fewer than two configured populations have valid data.\n\n")
+    next
+  }
+  sslist <- stats::setNames(lapply(pops, function(p) filter(dat, pop == p)), pops)
+  result <- heterogeneity_test(sslist)
+
+  # EUR-referenced transferability: IVW slope, sign concordance, correlation.
+  if ("EUR" %in% pops) {
+    all_pairs[[trait]] <- eur_oriented_pairs(dat, pops)
+    all_transferability[[trait]] <- transferability_summary(all_pairs[[trait]]) %>%
+      mutate(trait = trait, .before = 1)
+  }
+  n_tests <- sum(!is.na(result$Q$Qpval))
+  mt_thres <- if (n_tests > 0L) alpha / n_tests else NA_real_
+  result$Q <- result$Q %>% mutate(fdr = p.adjust(Qpval, method = "BH")) %>% arrange(Qpval)
+  hits <- result$Q %>% filter(!is.na(Qpval), Qpval <= mt_thres)
+  # Keep this trait's Bonferroni SNPs for the publication figures, with the
+  # population making the largest contribution to heterogeneity at each SNP.
+  if (nrow(hits)) {
+    lead_contributor <- result$Qj %>% semi_join(hits, by = "snpid") %>%
+      pivot_longer(-snpid, names_to = "lead_pop", values_to = "p") %>%
+      filter(is.finite(p)) %>% group_by(snpid) %>% slice_min(p, n = 1, with_ties = FALSE) %>%
+      ungroup() %>% select(snpid, lead_pop)
+    all_hits[[trait]] <- hits %>% select(snpid, Qpval) %>%
+      left_join(lead_contributor, by = "snpid")
+  }
+  nominal_hits <- result$Q %>% filter(!is.na(Qpval), Qpval < alpha)
+
+  counts <- tibble::tibble(population = pops,
+    variants = vapply(pops, function(p) sum(dat$pop == p), integer(1)))
+  summary <- tibble::tibble(
+    variants_tested = n_tests,
+    bonferroni_threshold = mt_thres,
+    nominal_Q_p_lt_0_05 = nrow(nominal_hits),
+    bonferroni_significant = nrow(hits),
+    FDR_lt_0_05 = sum(result$Q$fdr < alpha, na.rm = TRUE),
+    smallest_Q_p = if (!n_tests) NA_real_ else min(result$Q$Qpval, na.rm = TRUE),
+    smallest_FDR = if (all(is.na(result$Q$fdr))) NA_real_ else min(result$Q$fdr, na.rm = TRUE)
+  )
+  cat("**Variant counts by population**\n\n")
+  tl <- toupper(trait)
+  show_table(counts, paste(tl, "counts"), paste0(tl, ": variant counts by population"))
+  cat("\n\n**Overall heterogeneity summary**\n\n")
+  show_table(summary, paste(tl, "Q summary"), paste0(tl, ": overall heterogeneity summary"))
+  if (!is.null(all_transferability[[trait]])) {
+    cat("\n\n**Transferability versus EUR (SNPs oriented to the EUR effect-increasing allele)**\n\n")
+    show_table(all_transferability[[trait]] %>% select(-trait), paste(tl, "transferability"),
+               paste0(tl, ": IVW slope, sign concordance and correlation versus EUR"), digits = 3)
+  }
+  cat("\n\n**SNPs passing this trait's Bonferroni threshold**\n\n")
+  show_table(hits %>% select(snpid, n_pop, beta_fixed, se_fixed, Q, Qdf, Qpval, fdr),
+             paste(tl, "Bonferroni SNPs"), paste0(tl, ": SNPs passing the Bonferroni threshold for Cochran's Q"))
+  # Full per-SNP results (all SNPs, with per-population contribution p-values).
+  export_only(result$Q %>% left_join(result$Qj %>% rename_with(~ paste0("contrib_p_", .x), -snpid),
+                                     by = "snpid"),
+              paste(tl, "all SNPs Q"),
+              paste0(tl, ": Cochran's Q and per-population contribution p-values for every SNP (Excel only)"))
+  cat("\n\n**Nominally heterogeneous SNPs (Q p < 0.05): per-population Q contributions**\n\n")
+  if (nrow(nominal_hits)) {
+    nominal_qj <- result$Qj %>% semi_join(nominal_hits, by = "snpid")
+    show_table(nominal_qj, paste(tl, "nominal Q contrib"),
+               paste0(tl, ": per-population contribution p-values for SNPs with Q p < 0.05"))
+  } else {
+    cat("No SNPs have nominal Q p < 0.05.\n")
+  }
+  cat("\n\n**Per-population Q contribution plot** (method: ", contribution_method, ")\n\n", sep = "")
+  print(plot_qj(result$Qj, paste0(toupper(trait), ": per-population Q contributions")))
+  cat("\n\n**QQ plot and genomic inflation estimates for per-population Q contributions**\n\n")
+  make_qq_plot(result$Qj, paste0(toupper(trait), ": per-population Q contribution QQ plot"),
+               sheet = paste(tl, "lambda"))
+  cat("\n\n**Population-specific estimates for Bonferroni-significant SNPs**\n\n")
+  print(plot_heterogeneous_snps(dat, hits, paste0(toupper(trait), ": Bonferroni-significant heterogeneity SNPs")))
+
+  qj_long <- result$Qj %>% pivot_longer(-snpid, names_to = "population", values_to = "p") %>%
+    filter(!is.na(p))
+  qj_summary <- qj_long %>% group_by(population) %>%
+    summarise(variants_with_estimate = n(),
+      fraction_contribution_p_lt_0_05 = mean(p < alpha), .groups = "drop") %>%
+    arrange(desc(fraction_contribution_p_lt_0_05))
+  cat("\n\n**Population-level Q contribution summary**\n\n")
+  show_table(qj_summary, paste(tl, "contrib summary"),
+             paste0(tl, ": proportion of SNPs where each population's contribution has p < 0.05"), digits = 3)
+
+  # EUR-referenced expected-versus-observed replication for the full exposure.
+  if ("EUR" %in% pops && "pval" %in% names(dat)) {
+    cat("\n\n### Expected versus observed replication: all exposure SNPs\n\n")
+    reference <- filter(dat, pop == "EUR")
+    replication_rows <- list()
+    replication_failures <- list()
+    for (target_pop in setdiff(pops, "EUR")) {
+      comparison <- replication_by_population(reference, filter(dat, pop == target_pop),
+                                               replication_discovery_p, alpha)
+      if (is.null(comparison)) next
+      # Save the list values before mutate creates a column with the same name.
+      n_discovery <- comparison$n_discovery
+      n_paired <- comparison$n_paired
+      replication_rows[[target_pop]] <- comparison$res %>%
+        mutate(comparison = paste("EUR vs", target_pop),
+               n_discovery = n_discovery, n_paired = n_paired, .before = 1)
+      if (nrow(comparison$variants)) {
+        replication_failures[[target_pop]] <- comparison$variants %>%
+          mutate(comparison = paste("EUR vs", target_pop), .before = 1)
+      }
+    }
+    if (length(replication_rows)) {
+      replication_table <- bind_rows(replication_rows)
+      show_table(replication_table, paste(tl, "replication"),
+        paste0(tl, ": expected versus observed replication (EUR discovery p < ", replication_discovery_p, ")"),
+        caption = paste0("EUR discovery SNPs with p < ", format(replication_discovery_p, scientific = TRUE),
+                         "; replication significance alpha = 0.05"))
+      failure_table <- bind_rows(replication_failures)
+      if (nrow(failure_table)) {
+        failures <- failure_table %>% filter(replication_fail | sign_fail) %>%
+          select(comparison, snpid, expected_power, observed_sig, replication_fail,
+                 expected_sign, observed_sign, sign_fail)
+        cat("\n\n**Variants with expected-but-not-observed replication**\n\n")
+        if (nrow(failures)) show_table(failures, paste(tl, "replication fails"),
+          paste0(tl, ": variants expected to replicate (probability > 0.95) that did not"))
+        else cat("No variants meet the expected replication failure criteria.\n")
+        export_only(failure_table, paste(tl, "replication SNPs"),
+          paste0(tl, ": per-SNP expected and observed replication, all EUR discovery SNPs (Excel only)"))
+      }
+    } else {
+      cat("Replication analysis skipped: EUR estimates or p-values are unavailable.\n")
+    }
+  } else {
+    cat("\n\nReplication analysis skipped: EUR data or p-values are unavailable.\n")
+  }
+
+  if ("Drug" %in% names(dat)) {
+    dat_drug <- dat %>% filter(!is.na(Drug), as.character(Drug) != "")
+    drug_pops <- pops[vapply(pops, function(p) any(dat_drug$pop == p), logical(1))]
+    if (nrow(dat_drug) && length(drug_pops) >= 2L) {
+      drug_sslist <- stats::setNames(lapply(drug_pops, function(p) filter(dat_drug, pop == p)), drug_pops)
+      drug_result <- heterogeneity_test(drug_sslist)
+      n_drug_tests <- sum(!is.na(drug_result$Q$Qpval))
+      drug_mt_thres <- if (n_drug_tests > 0L) alpha / n_drug_tests else NA_real_
+      drug_result$Q <- drug_result$Q %>% mutate(fdr = p.adjust(Qpval, method = "BH")) %>% arrange(Qpval)
+      drug_hits <- drug_result$Q %>% filter(!is.na(Qpval), Qpval <= drug_mt_thres)
+      # Keep drug-target Bonferroni hits for the combined publication figure.
+      if (nrow(drug_hits)) {
+        all_drug_hits[[trait]] <- list(
+          est = dat_drug %>% semi_join(drug_hits, by = "snpid") %>% select(snpid, pop, beta, se),
+          hits = drug_hits %>% left_join(dat_drug %>% distinct(snpid, .keep_all = TRUE) %>%
+                                           select(snpid, Drug, any_of("Target gene")), by = "snpid"),
+          qj = drug_result$Qj %>% semi_join(drug_hits, by = "snpid"))
+      }
+      drug_nominal_hits <- drug_result$Q %>% filter(!is.na(Qpval), Qpval < alpha)
+      drug_map <- dat_drug %>% distinct(snpid, Drug)
+      drug_summary <- drug_result$Q %>% left_join(drug_map, by = "snpid") %>%
+        group_by(Drug) %>% summarise(n_snps = n_distinct(snpid),
+          n_nominal_Q_p_lt_0_05 = n_distinct(snpid[snpid %in% drug_nominal_hits$snpid]),
+          n_bonferroni_significant = n_distinct(snpid[snpid %in% drug_hits$snpid]),
+          proportion_FDR_lt_0_05 = mean(fdr < alpha, na.rm = TRUE),
+          median_Q_p = median(Qpval, na.rm = TRUE), median_FDR = median(fdr, na.rm = TRUE),
+          min_FDR = min(fdr, na.rm = TRUE), .groups = "drop") %>%
+        arrange(desc(n_bonferroni_significant), median_Q_p)
+      cat("\n\n### Drug-target subset heterogeneity\n\n")
+      cat("Tests: ", n_drug_tests, "; Bonferroni threshold: ", signif(drug_mt_thres, 5),
+          "; significant SNPs: ", nrow(drug_hits), "\n\n", sep = "")
+      cat("**Summary by drug class**\n\n")
+      show_table(drug_summary, paste(tl, "drug summary"),
+                 paste0(tl, ": drug-target heterogeneity summary by drug class"), digits = 4)
+      cat("\n\n**Drug-target SNPs passing this subset's Bonferroni threshold**\n\n")
+      show_table(drug_hits %>% left_join(drug_map, by = "snpid") %>%
+        select(snpid, Drug, n_pop, beta_fixed, se_fixed, Q, Qdf, Qpval, fdr),
+        paste(tl, "drug Bonferroni"), paste0(tl, ": drug-target SNPs passing the drug-target Bonferroni threshold"))
+      export_only(drug_result$Q %>% left_join(drug_map, by = "snpid") %>%
+                    left_join(drug_result$Qj %>% rename_with(~ paste0("contrib_p_", .x), -snpid), by = "snpid"),
+                  paste(tl, "drug all SNPs Q"),
+                  paste0(tl, ": Cochran's Q and per-population contribution p-values for every drug-target SNP (Excel only)"))
+      cat("\n\n**Nominal drug-target heterogeneity: per-population Q contributions**\n\n")
+      if (nrow(drug_nominal_hits)) {
+        drug_nominal_qj <- drug_result$Qj %>% semi_join(drug_nominal_hits, by = "snpid") %>%
+          left_join(drug_map, by = "snpid")
+        show_table(drug_nominal_qj, paste(tl, "drug nominal contrib"),
+                   paste0(tl, ": per-population contribution p-values for drug-target SNPs with Q p < 0.05"))
+      } else {
+        cat("No drug-target SNPs have nominal Q p < 0.05.\n")
+      }
+      cat("\n\n**Drug-target per-population Q contribution plot**\n\n")
+      print(plot_qj(drug_result$Qj, paste0(toupper(trait), ": drug-target per-population Q contributions")))
+      cat("\n\n**Drug-target QQ plot and genomic inflation estimates**\n\n")
+      make_qq_plot(drug_result$Qj, paste0(toupper(trait), ": drug-target Q contribution QQ plot"),
+                   sheet = paste(tl, "drug lambda"))
+      cat("\n\n**Population-specific estimates for drug-target Bonferroni hits**\n\n")
+      drug_forest_plots <- plot_drug_hits_forest(dat_drug, drug_hits, drug_result$Qj,
+        paste0(toupper(trait), ": drug-target Bonferroni-significant SNPs"))
+      for (p in drug_forest_plots) print(p)
+
+      drug_qj_summary <- drug_result$Qj %>% left_join(drug_map, by = "snpid") %>%
+        pivot_longer(all_of(drug_pops), names_to = "population", values_to = "p") %>%
+        group_by(Drug, population) %>%
+        summarise(variants_with_estimate = sum(!is.na(p)),
+          fraction_contribution_p_lt_0_05 = if (all(is.na(p))) NA_real_ else mean(p < alpha, na.rm = TRUE),
+          .groups = "drop") %>% arrange(Drug, desc(fraction_contribution_p_lt_0_05))
+      cat("\n\n**Per-population Q contribution fractions by drug class**\n\n")
+      show_table(drug_qj_summary, paste(tl, "drug contrib summary"),
+                 paste0(tl, ": per-population contribution fractions by drug class"), digits = 3)
+
+      # Drug-target EUR replication, using nominal EUR discovery p < 0.05 as in
+      # the original target-stratified analysis. Pair variants by identifier.
+      if ("EUR" %in% drug_pops && "pval" %in% names(dat_drug)) {
+        cat("\n\n### Expected versus observed replication: drug-target SNPs\n\n")
+        drug_reference <- filter(dat_drug, pop == "EUR")
+        drug_replication_rows <- list()
+        for (target_pop in setdiff(drug_pops, "EUR")) {
+          comparison <- replication_by_population(drug_reference, filter(dat_drug, pop == target_pop),
+                                                   drug_replication_discovery_p, alpha)
+          if (is.null(comparison)) next
+          # Save the list values before mutate creates a column with the same name.
+          n_discovery <- comparison$n_discovery
+          n_paired <- comparison$n_paired
+          drug_replication_rows[[target_pop]] <- comparison$res %>%
+            mutate(comparison = paste("EUR vs", target_pop),
+                   n_discovery = n_discovery, n_paired = n_paired, .before = 1)
+        }
+        if (length(drug_replication_rows)) {
+          show_table(bind_rows(drug_replication_rows), paste(tl, "drug replication"),
+            paste0(tl, ": drug-target expected versus observed replication (EUR discovery p < ",
+                   drug_replication_discovery_p, ")"),
+            caption = paste0("Drug-target EUR discovery SNPs with p < ", drug_replication_discovery_p,
+                             "; replication significance alpha = 0.05"))
+        } else {
+          cat("No drug-target replication comparisons are available.\n")
+        }
+      } else {
+        cat("\n\nDrug-target replication skipped: EUR data or p-values are unavailable.\n")
+      }
+    } else {
+      cat("\n\nDrug-target analysis skipped: fewer than two populations have annotated variants.\n")
+    }
+  } else {
+    cat("\n\nNo `Drug` annotation column; drug-target analysis not applicable.\n")
+  }
+  cat("\n\n---\n\n")
+}
+```
+
+# Cross-ancestry effect comparison figures
+
+Each panel plots non-European against European effect estimates for the LD-clumped instruments, with every SNP oriented to the European effect-increasing allele, so concordant SNPs lie above zero. The dashed line is y = x and the blue line is the IVW slope through the origin. Grey bars are 95% CIs for the non-European estimates, truncated at the panel limits. Panels in the same row share axis limits. Figures are also saved to `figure_dir` as PDF and PNG.
+
+```{r cross-ancestry-figures, fig.width=12, fig.height=8}
+dir.create(figure_dir, showWarnings = FALSE, recursive = TRUE)
+for (group in names(figure_groups)) {
+  group_traits <- intersect(figure_groups[[group]], names(all_pairs))
+  if (!length(group_traits)) next
+  p <- plot_cross_ancestry(all_pairs[group_traits], show_ci = show_ci)
+  print(p)
+  for (ext in c("pdf", "png")) {
+    ggsave(file.path(figure_dir, paste0("cross_ancestry_", group, ".", ext)), p,
+           width = 12, height = 2.8 * length(group_traits) + 0.6, dpi = 300)
+  }
+}
+```
+
+```{r transferability-table}
+if (length(all_transferability)) {
+  show_table(bind_rows(all_transferability), "Transferability all traits",
+             "IVW slope of non-EUR on EUR betas, sign concordance and correlation, by trait and population",
+             digits = 3, print_it = FALSE,
+             caption = "IVW slope of non-EUR on EUR betas, sign concordance and correlation, by trait and population")
+}
+```
+
+# Publication figures with heterogeneous SNPs
+
+These figures plot non-European against European betas for each trait, in the layout used for the manuscript (rows = traits, columns = populations, square panels with shared limits within a row). The SNPs that passed each trait's Bonferroni threshold for Cochran's Q (see *SNPs passing this trait's Bonferroni threshold* above) are drawn on top in colour. A ring marks the panel for the population that contributes most to heterogeneity at that SNP. If the largest contributor is EUR, no panel is ringed.
+
+Background points come from `r if (pub_base_data == "csv") "the rescaling pipeline's harmonised comparison CSVs, which exclude palindromic SNPs and include only the METAL clumped SNPs" else "the .rds files used for the heterogeneity tests"`. Bonferroni SNPs that are not in the background data are listed in the table below; they are not plotted.
+
+```{r publication-figures, results='asis', fig.width=7.1, fig.height=4.65}
+suppressPackageStartupMessages(library(patchwork))
+if (pub_stage == "before" && pub_base_data != "csv")
+  stop("pub_stage = 'before' needs pub_base_data = 'csv' (the .rds files hold rescaled betas only).")
+
+# Convert "chr:pos:A1:A2" (CSV) to "chr:pos_A1_A2" (.rds) so SNPs can be matched.
+csv_to_snpid <- function(x) sub("^([^:]+:[^:]+):([^:]+):([^:]+)$", "\\1_\\2_\\3", x)
+
+read_pub_points <- function(trait) {
+  if (pub_base_data == "csv") {
+    csv_name <- if (trait %in% names(csv_trait_names)) csv_trait_names[[trait]] else trait
+    f <- file.path(data_dir, paste0("harmonised_", csv_name, "_beta_SE_corrected_comparison.csv"))
+    if (!file.exists(f)) { cat("Missing CSV for ", trait, ": ", f, "\n\n", sep = ""); return(NULL) }
+    utils::read.csv(f, stringsAsFactors = FALSE) %>%
+      transmute(trait = trait, snpid = csv_to_snpid(SNP), population, beta_EUR,
+                y = if (pub_stage == "after") beta_population_corrected else beta_population)
+  } else {
+    dat <- readRDS(files[[trait]]) %>% filter(pop %in% populations) %>%
+      distinct(pop, snpid, .keep_all = TRUE)
+    eur <- dat %>% filter(pop == "EUR") %>% select(snpid, beta_EUR = beta)
+    dat %>% filter(pop != "EUR") %>% inner_join(eur, by = "snpid") %>%
+      transmute(trait = trait, snpid, population = pop, beta_EUR, y = beta)
+  }
+}
+
+# Tick breaks kept clear of the panel edges (stops labels colliding between
+# neighbouring panels); asks for more breaks if fewer than two would remain.
+inner_breaks <- function(n) function(l) {
+  keep <- function(b) b[b > l[1] + 0.06 * diff(l) & b < l[2] - 0.06 * diff(l)]
+  b <- keep(pretty(l, n = n))
+  if (length(b) < 2L) b <- keep(pretty(l, n = 2 * n))
+  b
+}
+
+make_pub_panel <- function(pts, hit_pts, lims, tr, pop, i, j, n_pop, tag, trait_lab) {
+  d <- filter(pts, trait == tr, population == pop) %>%
+    mutate(pop_lab = pop, trait_lab = trait_lab)
+  h <- filter(hit_pts, trait == tr, population == pop) %>%
+    mutate(pop_lab = pop, trait_lab = trait_lab)
+  p <- ggplot(d, aes(beta_EUR, y)) +
+    geom_hline(yintercept = 0, colour = "grey85", linewidth = 0.25) +
+    geom_vline(xintercept = 0, colour = "grey85", linewidth = 0.25) +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", linewidth = 0.3, colour = "grey30") +
+    geom_point(shape = 16, size = 0.6, alpha = 0.45, colour = "black")
+  if (pub_stage == "before") {
+    p <- p + geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+                         linewidth = 0.5, colour = "#2166AC")
+  }
+  p <- p +
+    # Second layer: Bonferroni-significant heterogeneity SNPs.
+    geom_point(data = h, aes(colour = "Bonferroni-significant heterogeneity (Cochran's Q)"),
+               shape = 16, size = 1.1) +
+    geom_point(data = filter(h, lead), aes(shape = "Largest contributor to heterogeneity"),
+               size = 2.2, stroke = 0.4, colour = "black") +
+    scale_colour_manual(values = pub_hit_colour, name = NULL, drop = FALSE,
+                        limits = "Bonferroni-significant heterogeneity (Cochran's Q)",
+                        guide = guide_legend(order = 1)) +
+    scale_shape_manual(values = 1, name = NULL, drop = FALSE,
+                       limits = "Largest contributor to heterogeneity",
+                       guide = guide_legend(order = 2)) +
+    annotate("text", x = lims[1], y = lims[2], label = tag, hjust = -0.3, vjust = 1.3,
+             fontface = "bold", size = pub_base_pt / .pt) +
+    scale_x_continuous(breaks = inner_breaks(3)) +
+    scale_y_continuous(breaks = inner_breaks(4)) +
+    coord_equal(xlim = lims, ylim = lims, expand = FALSE) +
+    labs(x = NULL, y = NULL) +
+    facet_grid(rows = if (j == n_pop) vars(trait_lab) else NULL,
+               cols = if (i == 1) vars(pop_lab) else NULL) +
+    theme_classic(base_size = pub_base_pt) +
+    theme(axis.line = element_line(linewidth = 0.3),
+          axis.ticks = element_line(linewidth = 0.3),
+          axis.text = element_text(colour = "black", size = pub_base_pt - 1),
+          strip.background = element_blank(),
+          strip.text = element_text(face = "bold", size = pub_base_pt + 1),
+          legend.position = "bottom",
+          legend.text = element_text(size = pub_base_pt),
+          plot.margin = margin(2, 2, 2, 2))
+  if (j > 1) p <- p + theme(axis.text.y = element_blank())
+  p
+}
+
+pub_populations <- setdiff(populations, "EUR")
+missing_hits <- list()
+for (group in names(figure_groups)) {
+  group_traits <- intersect(figure_groups[[group]], names(files))
+  if (!length(group_traits)) next
+  pts <- bind_rows(lapply(group_traits, read_pub_points))
+  if (!nrow(pts)) next
+  group_traits <- intersect(group_traits, unique(pts$trait))
+  hits_long <- bind_rows(all_hits[group_traits], .id = "trait")
+  hit_pts <- if (nrow(hits_long)) {
+    pts %>% inner_join(hits_long, by = c("trait", "snpid")) %>%
+      mutate(lead = !is.na(lead_pop) & lead_pop == population)
+  } else pts[0, ] %>% mutate(Qpval = numeric(), lead_pop = character(), lead = logical())
+  if (nrow(hits_long)) {
+    missing_hits[[group]] <- hits_long %>% anti_join(distinct(pts, trait, snpid), by = c("trait", "snpid"))
+  }
+
+  # Shared, square limits per row so y = x sits at 45 degrees.
+  row_limits <- pts %>% group_by(trait) %>%
+    summarise(lo = min(c(beta_EUR, y), na.rm = TRUE), hi = max(c(beta_EUR, y), na.rm = TRUE),
+              .groups = "drop") %>%
+    mutate(pad = 0.04 * (hi - lo), lo = lo - pad, hi = hi + pad)
+
+  panels <- list()
+  for (i in seq_along(group_traits)) for (j in seq_along(pub_populations)) {
+    tr <- group_traits[i]
+    lims <- unlist(row_limits[row_limits$trait == tr, c("lo", "hi")])
+    lab <- dplyr::coalesce(unname(trait_labels[tr]), toupper(tr))
+    panels[[length(panels) + 1]] <- make_pub_panel(
+      pts, hit_pts, lims, tr, pub_populations[j], i, j, length(pub_populations),
+      tag = letters[(i - 1) * length(pub_populations) + j], trait_lab = lab)
+  }
+  grid_fig <- wrap_plots(panels, ncol = length(pub_populations), byrow = TRUE)
+
+  y_lab <- ggplot() + theme_void() +
+    annotate("text", x = 0, y = 0, label = "Non-European beta estimates", angle = 90,
+             size = (pub_base_pt + 1) / .pt)
+  x_lab <- ggplot() + theme_void() +
+    annotate("text", x = 0, y = 0, label = "European beta estimates", size = (pub_base_pt + 1) / .pt)
+  # Legend collected once and placed below the x-axis title.
+  fig <- wrap_plots(y_lab, grid_fig, plot_spacer(), x_lab, ncol = 2,
+                    widths = c(0.025, 1), heights = c(1, 0.025)) +
+    plot_layout(guides = "collect") &
+    theme(legend.position = "bottom", legend.margin = margin(0, 0, 0, 0),
+          legend.box.spacing = unit(1, "mm"))
+
+  cat("\n\n## ", tools::toTitleCase(gsub("_", " ", group)), "\n\n", sep = "")
+  print(fig)
+  out_file <- file.path(figure_dir, paste0("Figure_", group, "_vs_EUR_", pub_stage, "_heterogeneity"))
+  ggsave(paste0(out_file, ".pdf"), fig, width = pub_fig_width_mm, height = pub_fig_height_mm,
+         units = "mm", device = if (capabilities("cairo")) cairo_pdf else "pdf")
+  ggsave(paste0(out_file, ".png"), fig, width = pub_fig_width_mm, height = pub_fig_height_mm,
+         units = "mm", dpi = 600, bg = "white")
+  ggsave(paste0(out_file, ".tiff"), fig, width = pub_fig_width_mm, height = pub_fig_height_mm,
+         units = "mm", dpi = 600, compression = "lzw", bg = "white")
+  cat("\n\nSaved `", basename(out_file), "` (.pdf / .png / .tiff) to `", figure_dir, "`.\n\n", sep = "")
+
+  shown <- hit_pts %>% distinct(trait, snpid) %>% count(trait, name = "bonferroni_snps_plotted")
+  cat("**Bonferroni-significant SNPs plotted**\n\n")
+  show_table(tibble::tibble(trait = group_traits) %>%
+    left_join(count(hits_long, trait, name = "bonferroni_snps"), by = "trait") %>%
+    left_join(shown, by = "trait") %>%
+    mutate(across(c(bonferroni_snps, bonferroni_snps_plotted), ~ dplyr::coalesce(.x, 0L))),
+    paste("Figure", group, "plotted"), paste0("Publication figure (", group, "): Bonferroni SNPs plotted"))
+  if (!is.null(missing_hits[[group]]) && nrow(missing_hits[[group]])) {
+    cat("\n\n**Bonferroni-significant SNPs not in the background data (not plotted)**\n\n")
+    show_table(missing_hits[[group]], paste("Figure", group, "not plotted"),
+               paste0("Publication figure (", group, "): Bonferroni SNPs not in the background data"))
+  }
+  cat("\n\n")
+}
+```
+
+# Publication figure: drug-target heterogeneity SNPs
+
+All drug-target SNPs that passed their trait's drug-target Bonferroni threshold, in one figure. Each panel is one SNP. Points are population-specific estimates with 95% CIs. The red square marks the population that contributes most to heterogeneity at that SNP (largest leave-one-out contribution), and the diamond at the bottom is the IVW fixed-effect estimate across all six populations, which the dotted line extends. Panels are lettered and ordered by trait, then by heterogeneity p-value. Units are set in `trait_units` and the trait order in `drug_fig_trait_order`. Saved to `figure_dir` as `Figure_drug_target_heterogeneity.{pdf,png,tiff}`.
+
+```{r drug-target-figure, fig.width=7.1, fig.height=5}
+if (!length(all_drug_hits)) {
+  cat("No drug-target SNPs passed the Bonferroni threshold for any trait.\n")
+} else {
+  trait_order <- intersect(drug_fig_trait_order, names(all_drug_hits))
+  trait_order <- c(trait_order, setdiff(names(all_drug_hits), trait_order))
+  label_of <- function(tr) dplyr::coalesce(unname(trait_labels[tr]), toupper(tr))
+
+  # Format a p-value as plotmath: mantissa %*% 10^exponent.
+  p_math <- function(p) {
+    e <- floor(log10(p)); m <- p / 10^e
+    ifelse(p >= 0.001, sprintf('italic(P)[Q]=="%.3f"', p),
+           sprintf('italic(P)[Q]=="%.1f"%%*%%10^%d', m, e))
+  }
+
+  hits_all <- bind_rows(lapply(trait_order, function(tr) {
+    h <- all_drug_hits[[tr]]$hits
+    gene <- if ("Target gene" %in% names(h)) h[["Target gene"]] else NA_character_
+    h %>% mutate(trait = tr, gene = gene) %>% arrange(Qpval)
+  })) %>%
+    mutate(order = row_number(),
+           alleles = sub("^[^_]+_(.)_(.)$", "\\1/\\2", snpid),
+           position = sub("_.*$", "", snpid),
+           unit = ifelse(trait %in% names(trait_units), trait_units[trait], ""),
+           unit = ifelse(is.na(unit) | unit == "", "", paste0(" (", unit, ")")),
+           # Two-line plotmath strip label: trait (units) - gene / position, drug class, P_Q
+           panel = sprintf('atop(bold("%s")~~~bold("%s")*"%s"~"-"~italic("%s"), "%s %s (%s)"~~%s)',
+                           letters[order], label_of(trait), unit, dplyr::coalesce(gene, ""), position, alleles,
+                           Drug, p_math(Qpval)),
+           panel = factor(panel, levels = unique(panel)))
+
+  lead_all <- bind_rows(lapply(trait_order, function(tr) {
+    all_drug_hits[[tr]]$qj %>% pivot_longer(-snpid, names_to = "pop", values_to = "p") %>%
+      filter(is.finite(p)) %>% group_by(snpid) %>% slice_min(p, n = 1, with_ties = FALSE) %>%
+      ungroup() %>% transmute(trait = tr, snpid, pop, lead = TRUE)
+  }))
+
+  pop_levels <- rev(c(populations, "IVW"))
+  est_all <- bind_rows(lapply(trait_order, function(tr) {
+    all_drug_hits[[tr]]$est %>% mutate(trait = tr)
+  })) %>%
+    bind_rows(hits_all %>% transmute(trait, snpid, pop = "IVW", beta = beta_fixed, se = se_fixed)) %>%
+    left_join(lead_all, by = c("trait", "snpid", "pop")) %>%
+    left_join(hits_all %>% select(trait, snpid, panel, beta_fixed), by = c("trait", "snpid")) %>%
+    mutate(type = factor(case_when(pop == "IVW" ~ "IVW fixed effect (all populations)",
+                                   !is.na(lead) ~ "Largest contributor to heterogeneity",
+                                   TRUE ~ "Population estimate"),
+                         levels = c("Population estimate", "Largest contributor to heterogeneity",
+                                    "IVW fixed effect (all populations)")),
+           pop = factor(pop, levels = pop_levels),
+           lo = beta - 1.96 * se, hi = beta + 1.96 * se)
+
+  n_panels <- nlevels(hits_all$panel)
+  ncol <- min(drug_fig_ncol, n_panels)
+  nrow <- ceiling(n_panels / ncol)
+
+  base_pt <- pub_base_pt
+  drug_fig <- ggplot(est_all, aes(x = beta, y = pop)) +
+    scale_y_discrete(drop = FALSE) +
+    geom_vline(xintercept = 0, colour = "grey60", linewidth = 0.3) +
+    geom_vline(aes(xintercept = beta_fixed), linetype = "dotted", colour = "grey30",
+               linewidth = 0.3) +
+    geom_hline(yintercept = 1.5, colour = "grey85", linewidth = 0.3) +
+    geom_errorbarh(aes(xmin = lo, xmax = hi, colour = type), height = 0, linewidth = 0.4) +
+    geom_point(aes(shape = type, colour = type, fill = type), size = 1.8, stroke = 0.4) +
+    scale_shape_manual(values = c(16, 15, 23), name = NULL, drop = FALSE) +
+    scale_colour_manual(values = c("black", pub_hit_colour, "black"), name = NULL, drop = FALSE) +
+    scale_fill_manual(values = c("black", pub_hit_colour, "white"), name = NULL, drop = FALSE) +
+    scale_x_continuous(breaks = scales::breaks_pretty(n = 4)) +
+    facet_wrap(vars(panel), ncol = ncol, scales = "free_x", labeller = label_parsed) +
+    labs(x = "Per-allele effect on exposure (95% CI)", y = NULL) +
+    theme_classic(base_size = base_pt) +
+    theme(axis.line = element_line(linewidth = 0.3),
+          axis.ticks = element_line(linewidth = 0.3),
+          axis.text = element_text(colour = "black", size = base_pt - 1),
+          axis.title.x = element_text(size = base_pt + 1, margin = margin(t = 4)),
+          strip.background = element_blank(),
+          strip.text = element_text(size = base_pt, hjust = 0.5),
+          panel.spacing.x = unit(4, "mm"), panel.spacing.y = unit(3, "mm"),
+          legend.position = "bottom", legend.text = element_text(size = base_pt),
+          plot.margin = margin(3, 4, 3, 3))
+
+  fig_h <- 14 + 50 * nrow
+  print(drug_fig)
+  out_file <- file.path(figure_dir, "Figure_drug_target_heterogeneity")
+  ggsave(paste0(out_file, ".pdf"), drug_fig, width = drug_fig_width_mm, height = fig_h,
+         units = "mm", device = if (capabilities("cairo")) cairo_pdf else "pdf")
+  ggsave(paste0(out_file, ".png"), drug_fig, width = drug_fig_width_mm, height = fig_h,
+         units = "mm", dpi = 600, bg = "white")
+  ggsave(paste0(out_file, ".tiff"), drug_fig, width = drug_fig_width_mm, height = fig_h,
+         units = "mm", dpi = 600, compression = "lzw", bg = "white")
+  show_table(hits_all %>% select(trait, snpid, gene, Drug, beta_fixed, se_fixed, Q, Qdf, Qpval, fdr),
+             "Figure drug-target SNPs", "Drug-target SNPs shown in the drug-target publication figure",
+             caption = "Drug-target SNPs shown in the figure", print_it = FALSE)
+}
+```
+
+# Multi-ancestry fine-mapping (MultiSuSiE)
+
+The drug-target SNPs with significant cross-population heterogeneity (previous section) are fine-mapped with MultiSuSiE (Rossen et al. 2026, *Nat Genet*), a multi-ancestry extension of the Sum of Single Effects model. For each SNP, a ±500 kb region is fine-mapped jointly across AFR, AMR, EAS, EUR, SAS and UGR, using each population's GWAS summary statistics and an LD matrix from the matching 1000 Genomes panel (UGR uses AFR). MultiSuSiE assumes the same causal variants in all populations but lets their effect sizes differ, so its **posterior mean causal effects** for each population show whether a credible set's effect genuinely differs between populations, after accounting for differences in LD.
+
+For each credible set the report shows:
+
+- the posterior inclusion probability (PIP) of every SNP in the region, and whether the original heterogeneity SNP is in a credible set
+- the posterior mean effect and 95% credible interval of the lead SNP in each population, conditional on it being causal
+- the posterior difference between each population and EUR, with a z-test
+- a check for LD mismatch between each population's GWAS and its reference panel.
+
+```{r multisusie, results='asis', fig.width=10, fig.height=4.5}
+label_of <- function(tr) dplyr::coalesce(unname(trait_labels[tr]), toupper(tr))
+dir.create(multisusie_dir, showWarnings = FALSE, recursive = TRUE)
+regions_dir <- file.path(multisusie_dir, "regions")
+results_dir <- file.path(multisusie_dir, "results")
+runner <- file.path("multisusie", "run_multisusie.py")
+
+# 1. Targets: the drug-target SNPs shown in the drug-target figure.
+if (exists("hits_all") && nrow(hits_all)) {
+  targets <- hits_all %>%
+    transmute(trait, snpid, chr = sub(":.*$", "", snpid),
+              pos = as.integer(sub("^[^:]+:([0-9]+)_.*$", "\\1", snpid)),
+              gene = dplyr::coalesce(gene, ""), drug = Drug, Qpval)
+  write.csv(targets, file.path(multisusie_dir, "targets.csv"), row.names = FALSE)
+  cat("**Fine-mapping targets** (written to `", file.path(multisusie_dir, "targets.csv"), "`)\n\n", sep = "")
+  show_table(targets, "MultiSuSiE targets", "MultiSuSiE fine-mapping targets (drug-target heterogeneity SNPs)")
+} else {
+  cat("No drug-target heterogeneity SNPs, so there is nothing to fine-map.\n\n")
+}
+
+# 2. Optionally run MultiSuSiE from the report.
+prepared <- dir.exists(regions_dir) &&
+  length(list.files(regions_dir, pattern = "^region_info\\.tsv$", recursive = TRUE)) > 0
+if (run_multisusie && prepared) {
+  cat("\n\nRunning MultiSuSiE...\n\n")
+  status <- system2(python_bin, c(runner, "--regions", regions_dir, "--out", results_dir,
+                                  "--L", multisusie_L, "--rho", multisusie_rho,
+                                  "--coverage", multisusie_coverage,
+                                  "--min-abs-corr", multisusie_min_abs_corr),
+                    stdout = TRUE, stderr = TRUE)
+  if (!is.null(attr(status, "status"))) {
+    cat("MultiSuSiE failed:\n\n```\n", paste(tail(status, 20), collapse = "\n"), "\n```\n\n")
+  }
+}
+
+# 3. Read and display results.
+res_file <- function(name) file.path(results_dir, paste0("all_", name, ".tsv"))
+if (!file.exists(res_file("run_info"))) {
+  cat("\n\n**MultiSuSiE results not found.** To produce them:\n\n",
+      "1. On the HPC, edit the settings at the top of `script/multisusie/prepare_regions.R` ",
+      "(GWAS paths, sample sizes and 1000 Genomes PLINK panels), then run ",
+      "`Rscript prepare_regions.R` from `script/multisusie/`.\n",
+      "2. Run `python3 run_multisusie.py` from the same folder ",
+      "(or set `run_multisusie <- TRUE` here).\n",
+      "3. Re-render this report.\n\n", sep = "")
+} else {
+  rd <- function(name) utils::read.delim(res_file(name), stringsAsFactors = FALSE)
+  # Python writes booleans as True/False; read them as logical.
+  is_true <- function(x) toupper(as.character(x)) %in% c("TRUE", "T")
+  run_info <- rd("run_info")
+  variants <- rd("variants")
+  cs <- if (file.exists(res_file("credible_sets")) && file.info(res_file("credible_sets"))$size > 1)
+    rd("credible_sets") else data.frame()
+  effects <- if (file.exists(res_file("cs_effects")) && file.info(res_file("cs_effects"))$size > 1)
+    rd("cs_effects") else data.frame()
+  diffs <- if (file.exists(res_file("cs_differences")) && file.info(res_file("cs_differences"))$size > 1)
+    rd("cs_differences") else data.frame()
+  diag <- rd("ld_diagnostics")
+
+  target_pip <- variants %>% filter(is_true(is_target)) %>%
+    select(region_id, target_snp = snp, target_pip = pip, target_cs = cs)
+  summary_tab <- run_info %>%
+    select(region_id, trait, gene, n_snps, converged, n_credible_sets, starts_with("ld_flags_")) %>%
+    left_join(target_pip, by = "region_id")
+  cat("\n\n## Summary by region\n\n")
+  show_table(summary_tab, "MultiSuSiE summary",
+             "MultiSuSiE: credible sets, target SNP PIP and LD-mismatch flags by region", digits = 3)
+  export_only(run_info, "MultiSuSiE run info",
+              "MultiSuSiE: settings, convergence, estimated phenotype variance and N by region")
+
+  if (nrow(cs)) {
+    cat("\n\n## Credible sets\n\n")
+    show_table(cs %>% select(-snps), "MultiSuSiE credible sets",
+               "MultiSuSiE: 95% credible sets with size, purity, lead SNP and whether they contain the target",
+               digits = 3)
+    export_only(cs, "MultiSuSiE CS members", "MultiSuSiE: credible sets including all member SNPs")
+  }
+  export_only(variants, "MultiSuSiE variants",
+              "MultiSuSiE: PIP, credible set and per-population posterior effects for every SNP")
+  export_only(diag, "MultiSuSiE LD diagnostics",
+              "MultiSuSiE: observed vs LD-expected z-scores per population (flag = possible LD mismatch)")
+
+  if (nrow(effects)) {
+    cat("\n\n## Posterior causal effects by population\n\n")
+    show_table(effects, "MultiSuSiE effects",
+               "MultiSuSiE: posterior mean effect (95% CrI) of each credible set's lead SNP by population")
+  }
+  if (nrow(diffs)) {
+    cat("\n\n## Population differences versus EUR\n\n")
+    show_table(diffs, "MultiSuSiE differences",
+               "MultiSuSiE: posterior difference in causal effect between each population and EUR")
+  }
+
+  # Plots: PIP across each region, and posterior effects per credible set.
+  for (r in unique(run_info$region_id)) {
+    ri <- run_info[run_info$region_id == r, ]
+    v <- variants %>% filter(region_id == r) %>%
+      mutate(cs_lab = ifelse(is.na(cs) | cs == "", "Not in a credible set", sub(",.*$", "", cs)),
+             target = is_true(is_target))
+    cat("\n\n### ", label_of(ri$trait), " - ", ri$gene, " (", ri$target_snp, ")\n\n", sep = "")
+    p_pip <- ggplot(v, aes(pos / 1e6, pip, colour = cs_lab)) +
+      geom_point(size = 1.4, alpha = 0.8) +
+      geom_point(data = filter(v, target), shape = 5, size = 3.5, colour = "black") +
+      scale_colour_manual(values = c("Not in a credible set" = "grey70",
+                                     setNames(scales::hue_pal()(max(1, length(unique(v$cs_lab)) - 1)),
+                                              setdiff(sort(unique(v$cs_lab)), "Not in a credible set"))),
+                          name = NULL) +
+      labs(x = paste0("Chromosome ", v$chr[1], " position (Mb)"), y = "PIP",
+           title = "Posterior inclusion probability",
+           subtitle = "Diamond: heterogeneity SNP from the drug-target analysis") +
+      theme_bw() + theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+    e <- effects %>% filter(region_id == r)
+    if (nrow(e)) {
+      e <- e %>% mutate(population = factor(population, levels = rev(populations)),
+                        cs_lab = paste0(cs, ": ", lead_snp))
+      p_eff <- ggplot(e, aes(post_mean, population)) +
+        geom_vline(xintercept = 0, colour = "grey60") +
+        geom_errorbarh(aes(xmin = lci, xmax = uci), height = 0) +
+        geom_point(size = 2) +
+        facet_wrap(vars(cs_lab), scales = "free_x") +
+        labs(x = "Posterior mean causal effect (95% CrI)", y = NULL,
+             title = "Posterior effects by population") +
+        theme_bw() + theme(panel.grid.minor = element_blank())
+      print(patchwork::wrap_plots(p_pip, p_eff, widths = c(1.2, 1)))
+    } else {
+      print(p_pip)
+      cat("\n\nNo credible sets were identified in this region.\n\n")
+    }
+  }
+}
+```
+
+# Export tables to Excel
+
+```{r export-excel, results='asis'}
+dir.create(table_dir, showWarnings = FALSE, recursive = TRUE)
+contents <- data.frame(sheet = names(excel_tables),
+                       description = unlist(excel_index[names(excel_tables)]),
+                       rows = vapply(excel_tables, nrow, integer(1)),
+                       stringsAsFactors = FALSE)
+wb <- openxlsx::createWorkbook()
+header <- openxlsx::createStyle(textDecoration = "bold", fgFill = "#EDEDED",
+                                border = "bottom", wrapText = FALSE)
+openxlsx::addWorksheet(wb, "Contents")
+openxlsx::writeData(wb, "Contents", contents, headerStyle = header)
+openxlsx::setColWidths(wb, "Contents", cols = 1:3, widths = c(32, 100, 8))
+openxlsx::freezePane(wb, "Contents", firstRow = TRUE)
+for (nm in names(excel_tables)) {
+  openxlsx::addWorksheet(wb, nm)
+  openxlsx::writeData(wb, nm, excel_tables[[nm]], headerStyle = header)
+  openxlsx::freezePane(wb, nm, firstRow = TRUE)
+  openxlsx::setColWidths(wb, nm, cols = seq_len(max(1, ncol(excel_tables[[nm]]))), widths = "auto")
+}
+openxlsx::saveWorkbook(wb, excel_file, overwrite = TRUE)
+cat("All ", nrow(contents), " tables in this report (plus full per-SNP results marked *Excel only*) ",
+    "are saved to `", excel_file, "`, one sheet per table, with a contents sheet listing them.\n\n", sep = "")
+if (requireNamespace("xfun", quietly = TRUE)) {
+  cat(as.character(xfun::embed_file(excel_file, text = "Download all tables (Excel workbook)")), "\n\n")
+}
+```
+
+# Interpretation and reproducibility
+
+For each exposure, Cochran's Q is calculated from the population-specific estimates using inverse-variance fixed-effect weights. Per-population contribution p-values describe how far each population departs from the others. With `contribution_method = "loo"` (default), each population's estimate is compared with the IVW estimate of the remaining populations, (beta_j - beta_-j) / sqrt(se_j^2 + se_-j^2), which is ~N(0, 1) under homogeneity for every population. The original Q_j = w_j (beta_j - beta_IVW)^2 statistic (`"qj"`) is deflated for populations that dominate the IVW estimate, such as EUR. Replication uses EUR as the discovery/reference population and compares observed replication with expected rates under the discovery effects and replication sampling variation. Expected significance is the two-sided power at alpha given the discovery effect and the replication SE, and observed significance uses a two-sided replication p-value. Because EUR discovery effects are selected on significance, they may be inflated by winner's curse, so expected counts are likely upper bounds. Non-EUR estimates in the input files have been rescaled by their slope against EUR (beta / slope, se / slope); this preserves each SNP's z-statistic, sign and significance, but it means the scatter-plot slopes are close to 1 partly by construction.
+
+```{r session-info}
+cat("Selected traits:", paste(names(files), collapse = ", "), "\n")
+cat("Population labels configured:", paste(populations, collapse = ", "), "\n")
+cat("Overall replication discovery p threshold:", replication_discovery_p, "\n")
+cat("Drug-target replication discovery p threshold:", drug_replication_discovery_p, "\n")
+cat("Per-population contribution method:", contribution_method, "\n")
+cat("Lambda SE method:", lambda_se_method,
+    if (lambda_se_method == "bootstrap") paste0("(", lambda_boot_n, " resamples, seed ", lambda_boot_seed, ")") else "", "\n\n")
+print(sessionInfo())
+```
